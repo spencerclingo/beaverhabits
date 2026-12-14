@@ -14,6 +14,30 @@ class HabitListNotFoundError(Exception):
     """The user has no initialized habit list."""
 
 
+class HabitKind(Enum):
+    """BUILD: a good habit to do. AVOID: a bad habit to stay clean from."""
+
+    BUILD = "build"
+    AVOID = "avoid"
+
+
+class DayState(Enum):
+    """Explicit day state for AVOID habits. No state means unlogged."""
+
+    CLEAN = "clean"
+    SLIPPED = "slipped"
+
+
+class _Unset:
+    """Sentinel distinguishing 'leave day state alone' from None (unlogged)."""
+
+    def __repr__(self) -> str:
+        return "UNSET"
+
+
+UNSET = _Unset()
+
+
 class CheckedRecord(Protocol):
     @property
     def day(self) -> datetime.date: ...
@@ -23,6 +47,12 @@ class CheckedRecord(Protocol):
 
     @done.setter
     def done(self, value: bool) -> None: ...
+
+    @property
+    def state(self) -> DayState | None: ...
+
+    @state.setter
+    def state(self, value: DayState | None) -> None: ...
 
     @property
     def text(self) -> str: ...
@@ -120,6 +150,12 @@ class Habit[R: CheckedRecord](Protocol):
     def name(self, value: str) -> None: ...
 
     @property
+    def kind(self) -> HabitKind: ...
+
+    @kind.setter
+    def kind(self, value: HabitKind) -> None: ...
+
+    @property
     def tags(self) -> list[str]: ...
 
     @tags.setter
@@ -153,7 +189,14 @@ class Habit[R: CheckedRecord](Protocol):
     def chips(self, value: list[str]) -> None: ...
 
     @property
-    def ticked_days(self) -> list[datetime.date]: ...
+    def ticked_days(self) -> list[datetime.date]:
+        """Success days: done days for BUILD, clean days for AVOID."""
+        ...
+
+    @property
+    def slipped_days(self) -> list[datetime.date]:
+        """Explicitly slipped days (AVOID habits only)."""
+        ...
 
     def ticked_count(
         self, start: datetime.date | None = None, end: datetime.date | None = None
@@ -166,8 +209,19 @@ class Habit[R: CheckedRecord](Protocol):
         return self.ticked_data.get(day)
 
     async def tick(
-        self, day: datetime.date, done: bool, text: str | None = None
-    ) -> CheckedRecord: ...
+        self,
+        day: datetime.date,
+        done: bool,
+        text: str | None = None,
+        state: DayState | None | _Unset = UNSET,
+    ) -> CheckedRecord:
+        """Log a day.
+
+        For AVOID habits, ``state`` is CLEAN/SLIPPED, or None to clear back
+        to unlogged. When ``state`` is UNSET (legacy callers), ``done``
+        maps to CLEAN/SLIPPED for AVOID habits.
+        """
+        ...
 
     def copy(self) -> "Habit": ...
 
@@ -214,7 +268,9 @@ class HabitList[H: Habit](Protocol):
     @backup.setter
     def backup(self, value: Backup) -> None: ...
 
-    async def add(self, name: str, tags: list | None = None) -> str: ...
+    async def add(
+        self, name: str, tags: list | None = None, kind: HabitKind = HabitKind.BUILD
+    ) -> str: ...
 
     async def remove(self, item: H) -> None: ...
 

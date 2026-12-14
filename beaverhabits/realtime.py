@@ -38,6 +38,7 @@ class ConnectionManager:
             "habit_id": event.habit_id,
             "day": event.day.strftime("%Y-%m-%d"),
             "done": event.done,
+            "state": event.state,
             "text": event.text,
             "timestamp": event.timestamp,
         }

@@ -6,13 +6,50 @@ from beaverhabits.logger import logger
 from beaverhabits.storage.storage import EVERY_DAY, Habit, HabitFrequency
 from beaverhabits.utils import date_move, get_period_fist_day, timeit
 
-CStatus = Enum("CStatus", [("DONE", auto()), ("PERIOD_DONE", auto())])
+CStatus = Enum("CStatus", [("DONE", auto()), ("PERIOD_DONE", auto()), ("SLIPPED", auto())])
 
 
 def done(
     habit: Habit, start: datetime.date, end: datetime.date
 ) -> dict[datetime.date, CStatus] | None:
-    return {day: CStatus.DONE for day in habit.ticked_days if start <= day <= end}
+    result = {day: CStatus.DONE for day in habit.ticked_days if start <= day <= end}
+    # AVOID habits: slipped days are explicit, unlogged days stay absent.
+    result.update(
+        {day: CStatus.SLIPPED for day in habit.slipped_days if start <= day <= end}
+    )
+    return result
+
+
+def avoid_stats(habit: Habit, today: datetime.date) -> dict[str, int]:
+    """Clean-streak stats for an AVOID habit.
+
+    An unlogged today does not break a streak ending yesterday (matching
+    how an unticked today behaves for BUILD habits); a slipped today, or
+    any unlogged/slipped earlier day, does.
+    """
+    clean = set(habit.ticked_days)
+
+    current = 0
+    day = today if today in clean else today - datetime.timedelta(days=1)
+    if today not in clean and today in set(habit.slipped_days):
+        day = None
+    while day is not None and day in clean:
+        current += 1
+        day -= datetime.timedelta(days=1)
+
+    longest = run = 0
+    previous = None
+    for day in sorted(clean):
+        run = run + 1 if previous and (day - previous).days == 1 else 1
+        longest = max(longest, run)
+        previous = day
+
+    return {
+        "current_streak": current,
+        "longest_streak": longest,
+        "clean_days": len(clean),
+        "slipped_days": len(set(habit.slipped_days)),
+    }
 
 
 class PeriodIterator:

@@ -6,6 +6,7 @@ from nicegui import app, ui
 from beaverhabits import utils
 from beaverhabits.frontend.components import (
     CalendarHeatmap,
+    avoid_stats_text,
     habit_heat_map,
     redirect,
 )
@@ -13,13 +14,23 @@ from beaverhabits.frontend.habit_page import card, card_title
 from beaverhabits.frontend.layout import layout
 from beaverhabits.frontend.menu import get_stats_date_range
 from beaverhabits.storage.meta import get_habit_heatmap_path
-from beaverhabits.storage.storage import Habit, HabitList, HabitListBuilder, HabitStatus
+from beaverhabits.storage.storage import (
+    Habit,
+    HabitKind,
+    HabitList,
+    HabitListBuilder,
+    HabitStatus,
+)
 
 
 def streak_card(habit: Habit, today: datetime.date, weeks: int):
     target = get_habit_heatmap_path(habit)
     with card(width=None):
         card_title(habit.name, target)
+        if habit.kind == HabitKind.AVOID:
+            ui.label(avoid_stats_text(today, habit)).classes(
+                "text-xs text-gray-500 flex justify-center"
+            )
         ui.space().classes("h-1")
         habit_calendar = CalendarHeatmap.build(today, weeks, calendar.MONDAY)
         habit_heat_map(habit, habit_calendar, readonly=True)

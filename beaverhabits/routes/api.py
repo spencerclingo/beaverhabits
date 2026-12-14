@@ -25,8 +25,10 @@ from beaverhabits.core.completions import CStatus, get_habit_date_completion
 from beaverhabits.events import HabitListChanged, publish
 from beaverhabits.realtime import manager
 from beaverhabits.storage.storage import (
+    DayState,
     Habit,
     HabitFrequency,
+    HabitKind,
     HabitList,
     HabitListBuilder,
     HabitListNotFoundError,
@@ -78,11 +80,13 @@ async def get_habits(
     habit_list: HabitList = Depends(current_habit_list),
 ):
     habits = HabitListBuilder(habit_list).status(status).build()
-    return [{"id": x.id, "name": x.name} for x in habits]
+    return [{"id": x.id, "name": x.name, "kind": x.kind.value} for x in habits]
 
 
 class CreateHabit(BaseModel):
     name: str
+    # "build" (good habit, default) or "avoid" (bad habit: clean/slipped days)
+    kind: HabitKind = HabitKind.BUILD
 
 
 @api_router.post("/habits", tags=["habits"])
@@ -94,10 +98,10 @@ async def post_habits(
         user, views.dummy_empty_habit_list()
     )
 
-    id = await habit_list.add(habit.name)
+    id = await habit_list.add(habit.name, kind=habit.kind)
     logger.info(f"Created new habit {id} for user {user.email}")
 
-    return {"id": id, "name": habit.name}
+    return {"id": id, "name": habit.name, "kind": habit.kind.value}
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +171,7 @@ class UpdateHabit(BaseModel):
         target_count: int
 
     name: str | None = None
+    kind: HabitKind | None = None
     star: bool | None = None
     status: HabitStatus | None = None
     period: UpdateHabitPeriod | None = None
@@ -182,6 +187,8 @@ async def put_habit(
     existing_habit = await views.get_user_habit(user, habit_id)
     if habit.name is not None:
         existing_habit.name = habit.name
+    if habit.kind is not None:
+        existing_habit.kind = habit.kind
     if habit.star is not None:
         existing_habit.star = habit.star
     if habit.status is not None:
@@ -265,7 +272,13 @@ async def get_habit_completions(
 
 
 class Tick(BaseModel):
-    done: bool
+    # Legacy boolean: done=true is a success day. For "avoid" habits it
+    # maps to clean (true) / slipped (false) when state is omitted.
+    done: bool | None = None
+    # AVOID habits only: "clean", "slipped", or "unlogged" (clear the day,
+    # keeping any note). Takes precedence over done; conflicting values
+    # are rejected.
+    state: Literal["clean", "slipped", "unlogged"] | None = None
     date: str
     text: str | None = None
     date_fmt: str = "%d-%m-%Y"
@@ -284,14 +297,36 @@ async def put_habit_completions(
 
     habit = await views.get_user_habit(user, habit_id)
     text = "" if "text" in tick.model_fields_set and tick.text is None else tick.text
-    await habit.tick(day, tick.done, text)
-    return {"day": day.strftime(tick.date_fmt), "done": tick.done}
+
+    if tick.state is not None:
+        if habit.kind != HabitKind.AVOID:
+            raise HTTPException(
+                status_code=400, detail="state is only valid for avoid habits"
+            )
+        state = None if tick.state == "unlogged" else DayState(tick.state)
+        done = state == DayState.CLEAN
+        if tick.done is not None and tick.done != done:
+            raise HTTPException(
+                status_code=400, detail="done conflicts with state"
+            )
+        record = await habit.tick(day, done, text, state=state)
+    elif tick.done is not None:
+        record = await habit.tick(day, tick.done, text)
+    else:
+        raise HTTPException(status_code=400, detail="done or state is required")
+
+    return {
+        "day": day.strftime(tick.date_fmt),
+        "done": record.done,
+        "state": record.state.value if record.state else None,
+    }
 
 
 def format_json_response(habit: Habit) -> dict:
     return {
         "id": habit.id,
         "name": habit.name,
+        "kind": habit.kind.value,
         "star": habit.star,
         "records": habit.records,
         "status": habit.status,
@@ -342,6 +377,11 @@ async def _apply_push_habit_list(user: User, msg: dict) -> None:
             continue
         if "name" in incoming:
             h.name = incoming["name"]
+        if "kind" in incoming:
+            try:
+                h.kind = HabitKind(incoming["kind"])
+            except ValueError:
+                pass
         if "star" in incoming:
             h.star = incoming["star"]
         if "status" in incoming:
@@ -363,7 +403,13 @@ async def _apply_push_habit_list(user: User, msg: dict) -> None:
 
     for habit_id, incoming in incoming_by_id.items():
         if habit_id not in existing_ids:
-            await habit_list.add(incoming.get("name", ""), tags=incoming.get("tags"))
+            try:
+                kind = HabitKind(incoming.get("kind", HabitKind.BUILD.value))
+            except ValueError:
+                kind = HabitKind.BUILD
+            await habit_list.add(
+                incoming.get("name", ""), tags=incoming.get("tags"), kind=kind
+            )
             # Set id to client-generated value.
             for h in habit_list.habits:
                 if h.name == incoming.get("name") and str(h.id) != habit_id:
@@ -405,7 +451,19 @@ async def sync_ws(websocket: WebSocket, token: str | None = Query(default=None))
                     day = datetime.datetime.strptime(msg["day"], "%Y-%m-%d").date()
                     habit = await views.get_user_habit(user, msg["habit_id"])
                     text = _websocket_tick_text(msg)
-                    record = await habit.tick(day, bool(msg.get("done", False)), text)
+                    if msg.get("state") in ("clean", "slipped", "unlogged"):
+                        state = (
+                            None
+                            if msg["state"] == "unlogged"
+                            else DayState(msg["state"])
+                        )
+                        record = await habit.tick(
+                            day, state == DayState.CLEAN, text, state=state
+                        )
+                    else:
+                        record = await habit.tick(
+                            day, bool(msg.get("done", False)), text
+                        )
                     await websocket.send_json(
                         {
                             "type": "tick_ack",

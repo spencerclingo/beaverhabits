@@ -5,10 +5,13 @@ from dataclasses import dataclass, field
 from beaverhabits.events import TickChanged, publish
 from beaverhabits.logger import logger
 from beaverhabits.storage.storage import (
+    UNSET,
     Backup,
     CheckedRecord,
+    DayState,
     Habit,
     HabitFrequency,
+    HabitKind,
     HabitList,
     HabitOrder,
     HabitStatus,
@@ -55,6 +58,22 @@ class DictRecord(CheckedRecord, DictStorage):
         self.data["done"] = value
 
     @property
+    def state(self) -> DayState | None:
+        # Only AVOID habits store an explicit state. A missing/invalid
+        # value means the day is unlogged (a note alone is not a slip).
+        try:
+            return DayState(self.data["state"])
+        except (KeyError, ValueError):
+            return None
+
+    @state.setter
+    def state(self, value: DayState | None) -> None:
+        if value is None:
+            self.data.pop("state", None)
+        else:
+            self.data["state"] = value.value
+
+    @property
     def text(self) -> str:
         return self.data.get("text", "")
 
@@ -74,6 +93,9 @@ class HabitDataCache:
 
     def refresh(self):
         self.ticked_days = [r.day for r in self.habit.records if r.done]
+        self.slipped_days = [
+            r.day for r in self.habit.records if r.state == DayState.SLIPPED
+        ]
         self.ticked_data = {r.day: r for r in self.habit.records}
 
 
@@ -106,6 +128,19 @@ class DictHabit(Habit[DictRecord], DictStorage):
     @name.setter
     def name(self, value: str) -> None:
         self.data["name"] = value
+
+    @property
+    def kind(self) -> HabitKind:
+        # Data written before this fork has no "kind": default to BUILD.
+        try:
+            return HabitKind(self.data.get("kind", HabitKind.BUILD.value))
+        except ValueError:
+            logger.error(f"Invalid kind value: {self.data.get('kind')}")
+            return HabitKind.BUILD
+
+    @kind.setter
+    def kind(self, value: HabitKind) -> None:
+        self.data["kind"] = HabitKind(value).value
 
     @property
     def tags(self) -> list[str]:
@@ -178,6 +213,10 @@ class DictHabit(Habit[DictRecord], DictStorage):
     def ticked_days(self) -> list[datetime.date]:
         return self.cache.ticked_days
 
+    @property
+    def slipped_days(self) -> list[datetime.date]:
+        return self.cache.slipped_days
+
     def ticked_count(
         self, start: datetime.date | None = None, end: datetime.date | None = None
     ) -> int:
@@ -193,8 +232,23 @@ class DictHabit(Habit[DictRecord], DictStorage):
         return self.cache.ticked_data
 
     async def tick(
-        self, day: datetime.date, done: bool, text: str | None = None
+        self,
+        day: datetime.date,
+        done: bool,
+        text: str | None = None,
+        state=UNSET,
     ) -> CheckedRecord:
+        # Resolve the AVOID day state. ``done`` mirrors CLEAN so existing
+        # streak/calendar logic keeps working; ``state`` additionally
+        # distinguishes SLIPPED from unlogged (no state stored).
+        if self.kind == HabitKind.AVOID:
+            if state is UNSET:
+                # Legacy boolean callers: done=clean, not done=slipped.
+                state = DayState.CLEAN if done else DayState.SLIPPED
+            done = state == DayState.CLEAN
+        else:
+            state = None
+
         # Find the record in the cache
         record = self.ticked_data.get(day)
         timestamp = time.time_ns() // 1_000_000
@@ -207,12 +261,16 @@ class DictHabit(Habit[DictRecord], DictStorage):
             if text is not None and record.text != text:
                 new_data["text"] = text
             record.data.update(new_data)
+            if record.state != state:
+                record.state = state
         else:
             data = {
                 "day": day.strftime(DAY_MASK),
                 "done": done,
                 "timestamp": timestamp,
             }
+            if state is not None:
+                data["state"] = state.value
             if text is not None:
                 data["text"] = text
             self.data["records"].append(data)
@@ -228,6 +286,7 @@ class DictHabit(Habit[DictRecord], DictStorage):
                     habit_id=self.id,
                     day=day,
                     done=record.done,
+                    state=record.state.value if record.state else None,
                     text=record.text or None,
                     timestamp=record.timestamp,
                 )
@@ -235,16 +294,36 @@ class DictHabit(Habit[DictRecord], DictStorage):
         return record
 
     async def merge(self, other: "DictHabit") -> None:
-        self_ticks = {r.day for r in self.records if r.done}
-        other_ticks = {r.day for r in other.records if r.done}
-        result = sorted(list(self_ticks | other_ticks))
-        self.data["records"] = [
-            {"day": day.strftime(DAY_MASK), "done": True} for day in result
-        ]
+        # Import merge: keep kind/state/notes. As upstream, a success day
+        # (done/clean) wins over a non-success day for the same date.
+        if other.kind == HabitKind.AVOID:
+            self.kind = HabitKind.AVOID
+
+        merged: dict[datetime.date, dict] = {}
+        for record in [*self.records, *other.records]:
+            current = merged.get(record.day)
+            if current is None:
+                merged[record.day] = dict(record.data)
+                continue
+            if record.done and not current.get("done"):
+                text = current.get("text") or record.text
+                merged[record.day] = dict(record.data)
+                if text:
+                    merged[record.day]["text"] = text
+            elif record.state == DayState.SLIPPED and not current.get("done"):
+                current["state"] = DayState.SLIPPED.value
+                if record.text and not current.get("text"):
+                    current["text"] = record.text
+            elif record.text and not current.get("text"):
+                current["text"] = record.text
+
+        self.data["records"] = [merged[day] for day in sorted(merged)]
+        self.cache.refresh()
 
     def copy(self) -> "Habit":
         new_data = {
             "name": self.name,
+            "kind": self.kind.value,
             "tags": self.tags,
             "star": self.star,
             "period": self.period.to_dict() if self.period else None,
@@ -320,9 +399,17 @@ class DictHabitList(HabitList[DictHabit], DictStorage):
             if habit.id == habit_id:
                 return habit
 
-    async def add(self, name: str, tags: list | None = None) -> str:
+    async def add(
+        self, name: str, tags: list | None = None, kind: HabitKind = HabitKind.BUILD
+    ) -> str:
         id = generate_short_hash(name)
-        d = {"name": name, "records": [], "id": id, "tags": tags or []}
+        d = {
+            "name": name,
+            "kind": HabitKind(kind).value,
+            "records": [],
+            "id": id,
+            "tags": tags or [],
+        }
         self.data["habits"].append(d)
         return id
 

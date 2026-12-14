@@ -15,6 +15,8 @@ class TickChanged:
     done: bool
     text: str | None
     timestamp: int
+    # AVOID habits: "clean" / "slipped" / None (unlogged or BUILD habit)
+    state: str | None = None
 
 
 @dataclass(frozen=True)

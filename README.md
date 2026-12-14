@@ -8,6 +8,49 @@
 
 A self-hosted habit tracking app without "Goals"
 
+> **Fork note (bad-habit tracking):** This fork of
+> [daya0576/beaverhabits](https://github.com/daya0576/beaverhabits) adds an
+> **Avoid** habit type for bad habits, alongside the original **Build**
+> (good) habits. Each day of an Avoid habit is *clean*, *slipped*, or
+> *unlogged*: click a day to cycle unlogged → clean → slipped → unlogged.
+> Clean days extend the clean streak (an unlogged today doesn't break a
+> streak ending yesterday), slipped days break it, and notes can record
+> slip details. The habit page and stats page show current/best clean
+> streak, clean days, and slipped days. Existing data without a habit
+> type loads as Build, and export/import preserves type and day states.
+> API: create/update habits with `"kind": "build" | "avoid"`, and log
+> Avoid days via `POST /api/v1/habits/{id}/completions` with
+> `"state": "clean" | "slipped" | "unlogged"` (legacy `"done"` still works;
+> for Avoid habits it maps to clean/slipped). Slipped days can be listed
+> with `GET .../completions?status=slipped`.
+>
+> The upstream Docker image does **not** include this feature — build the
+> image from this fork. Homelab example (host port 8765, SQLite `DATABASE`
+> storage on a persistent volume):
+>
+> ```yaml
+> services:
+>   beaverhabits:
+>     container_name: beaverhabits
+>     build:
+>       context: .
+>       dockerfile: docker/Dockerfile
+>     image: beaverhabits-avoid:latest
+>     user: "1000:1000" # match the owner of ./beaverhabits-data
+>     environment:
+>       - HABITS_STORAGE=DATABASE
+>       - FIRST_DAY_OF_WEEK=6
+>       - INDEX_HABIT_DATE_COLUMNS=7
+>     volumes:
+>       - ./beaverhabits-data:/app/.user
+>     ports:
+>       - "8765:8080"
+>     restart: unless-stopped
+> ```
+>
+> Then `docker compose up -d --build` and open `http://<homelab>:8765`.
+> Upstream attribution and license are preserved below/in `LICENSE`.
+
 <img src='https://github.com/daya0576/beaverhabits/assets/6239652/0418fa41-8985-46ef-b623-333b62b2f92e' width='250'>
 <img src='https://github.com/daya0576/beaverhabits/assets/6239652/c0ce98cf-5a44-4bbc-8cd3-c7afb20af671' width='250'>
 <img src='https://github.com/daya0576/beaverhabits/assets/6239652/516c19ca-9f55-4c21-9e6d-c8f0361a5eb2' width='250'>

@@ -6,6 +6,7 @@ from nicegui import ui
 
 from beaverhabits.configs import settings
 from beaverhabits.frontend import javascript
+from beaverhabits.core.completions import avoid_stats
 from beaverhabits.frontend.components import (
     CalendarHeatmap,
     HabitDateInput,
@@ -24,7 +25,7 @@ from beaverhabits.frontend.css import (
 )
 from beaverhabits.frontend.layout import layout, redirect
 from beaverhabits.storage.meta import get_habit_heatmap_path
-from beaverhabits.storage.storage import EVERY_DAY, Habit
+from beaverhabits.storage.storage import EVERY_DAY, Habit, HabitKind
 
 WEEKS_TO_DISPLAY = 15
 
@@ -58,6 +59,22 @@ def habit_page(today: datetime.date, habit: Habit):
     target = get_habit_heatmap_path(habit)
 
     with ui.column().classes("gap-y-2"):
+        if habit.kind == HabitKind.AVOID:
+            stats = avoid_stats(habit, today)
+            with card():
+                card_title("Avoid — clean streak", target)
+                ui.space().classes("h-1")
+                with ui.row().classes("gap-4 justify-center text-center"):
+                    for label, value in (
+                        ("Current streak", stats["current_streak"]),
+                        ("Best streak", stats["longest_streak"]),
+                        ("Clean days", stats["clean_days"]),
+                        ("Slipped days", stats["slipped_days"]),
+                    ):
+                        with ui.column().classes("gap-0 items-center"):
+                            ui.label(str(value)).classes("text-xl")
+                            ui.label(label).classes("text-xs text-gray-500")
+
         with card():
             HabitDateInput(
                 today, habit, refreshs=[habit_heat_map.refresh, habit_history.refresh]
@@ -79,8 +96,9 @@ def habit_page(today: datetime.date, habit: Habit):
             card_title("Notes", "#").tooltip("Press and hold to add notes/descriptions")
             habit_notes(habit)
 
-        if habit.period and (
-            habit.period != EVERY_DAY or settings.HABIT_SHOW_EVERY_DAY_STREAKS
+        if habit.kind == HabitKind.AVOID or (
+            habit.period
+            and (habit.period != EVERY_DAY or settings.HABIT_SHOW_EVERY_DAY_STREAKS)
         ):
             with card():
                 card_title("Best Streaks", target)

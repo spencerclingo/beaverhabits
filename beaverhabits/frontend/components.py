@@ -15,7 +15,7 @@ from beaverhabits import utils, views
 from beaverhabits.accessibility import index_total_badge_alternative_text
 from beaverhabits.configs import TagSelectionMode, settings
 from beaverhabits.core.backup import backup_to_telegram
-from beaverhabits.core.completions import CStatus, get_habit_date_completion
+from beaverhabits.core.completions import CStatus, avoid_stats, get_habit_date_completion
 from beaverhabits.core.note import update_square_style_context
 from beaverhabits.frontend import icons
 from beaverhabits.frontend.javascript import force_checkbox_blur
@@ -26,9 +26,12 @@ from beaverhabits.storage.dict import DAY_MASK, MONTH_MASK
 from beaverhabits.storage.meta import get_root_path
 from beaverhabits.storage.storage import (
     EVERY_DAY,
+    UNSET,
     Backup,
+    DayState,
     Habit,
     HabitFrequency,
+    HabitKind,
     HabitList,
     HabitStatus,
     habits_by_tags as _habits_by_tags,
@@ -167,6 +170,10 @@ async def habit_tick_dialog(habit: Habit, day: datetime.date):
                     display = value = chip
                     if ":" in chip:
                         display, value = chip.split(":", 1)
+                    if habit.kind == HabitKind.AVOID:
+                        display = {"yes": "Clean", "no": "Slipped"}.get(
+                            display.strip().lower(), display
+                        )
 
                     ui.button(
                         display, on_click=lambda c=value: dialog.submit((c, t.value))
@@ -177,7 +184,12 @@ async def habit_tick_dialog(habit: Habit, day: datetime.date):
         if record:
             if abs(len(e.value) - len(record.text)) < 24:
                 return
-        await habit.tick(day, record.done if record else False, e.value)
+        await habit.tick(
+            day,
+            record.done if record else False,
+            e.value,
+            state=record.state if record else None,
+        )
 
     t.on_value_change(t_value_change)
 
@@ -217,7 +229,11 @@ async def note_tick(
     elif chip.strip().lower() not in ("yes", "no"):
         note = note_append_tag(text, chip)
 
-    record = await habit.tick(day, yes, note)
+    if habit.kind == HabitKind.AVOID:
+        state = DayState.CLEAN if yes else DayState.SLIPPED
+        record = await habit.tick(day, yes, note, state=state)
+    else:
+        record = await habit.tick(day, yes, note)
     logger.info(f"Habit ticked: {day}, {chip} -> {yes}, note: {text} -> {note}")
 
     return record.done
@@ -225,15 +241,19 @@ async def note_tick(
 
 @ratelimiter(limit=30, window=30)
 @ratelimiter(limit=10, window=1)
-async def habit_tick(habit: Habit, day: datetime.date, value: bool):
+async def habit_tick(habit: Habit, day: datetime.date, value: bool, state=UNSET):
     # Avoid duplicate tick
     record = habit.record_by(day)
-    if record and record.done == value:
+    if record and record.done == value and (state is UNSET or record.state == state):
         return
 
-    # Transaction start
-    await habit.tick(day, value)
-    logger.info(f"Day {day} ticked: {value}")
+    # Transaction start. state=None explicitly clears an AVOID day to
+    # unlogged; UNSET keeps the legacy boolean mapping.
+    if state is UNSET:
+        await habit.tick(day, value)
+    else:
+        await habit.tick(day, value, state=state)
+    logger.info(f"Day {day} ticked: {value} state={state}")
 
 
 class HabitCheckBox(ui.checkbox):
@@ -304,14 +324,25 @@ class HabitCheckBox(ui.checkbox):
             # Long press diaglog
             value = await note_tick(self.habit, self.day)
             if value is not None:
-                self.value = value
+                self._update_style(value)
                 self._refresh()
 
     async def _click_event(self, e):
-        self.value = e.sender.value
-
-        # Do update completion status
-        await habit_tick(self.habit, self.day, self.value)
+        if self.habit.kind == HabitKind.AVOID:
+            # Tri-state cycle: unlogged -> clean -> slipped -> unlogged
+            record = self.habit.record_by(self.day)
+            current = record.state if record else None
+            nxt = {
+                None: DayState.CLEAN,
+                DayState.CLEAN: DayState.SLIPPED,
+                DayState.SLIPPED: None,
+            }[current]
+            self.value = nxt == DayState.CLEAN
+            await habit_tick(self.habit, self.day, self.value, state=nxt)
+            self._update_style(self.value, state=nxt)
+        else:
+            self.value = e.sender.value
+            await habit_tick(self.habit, self.day, self.value)
 
         self._refresh()
 
@@ -324,7 +355,7 @@ class HabitCheckBox(ui.checkbox):
         self.moving = True
         self.hold.set()
 
-    def _update_style(self, value: bool):
+    def _update_style(self, value: bool, state=UNSET):
         self.value = value
 
         # Theme colors
@@ -333,18 +364,38 @@ class HabitCheckBox(ui.checkbox):
         # Accessibility
         days = (self.today - self.day).days
         if days == 0:
-            self.props('aria-label="Today"')
+            label = "Today"
         elif days == 1:
-            self.props('aria-label="Yesterday"')
+            label = "Yesterday"
         else:
-            self.props(f'aria-label="{days} days ago"')
+            label = f"{days} days ago"
 
         # icons, e.g. sym_o_notes
         checked, unchecked = "sym_o_check", "sym_o_close"
-        if self.habit.period and self.habit.period != EVERY_DAY:
+        if self.habit.kind == HabitKind.AVOID:
+            if state is UNSET:
+                record = self.habit.record_by(self.day)
+                state = record.state if record else None
+            checked = "sym_o_shield"
+            unchecked = "sym_o_close" if state == DayState.SLIPPED else "sym_o_circle"
+            state_label = {
+                DayState.CLEAN: "clean",
+                DayState.SLIPPED: "slipped",
+                None: "not logged",
+            }[state]
+            label = f"{label}: {state_label} (click to change)"
+            self.props("color=negative" if state == DayState.SLIPPED else "color=primary")
+            if getattr(self, "_state_tooltip", None) is None:
+                self._state_tooltip = self.tooltip(
+                    f"{self.day.isoformat()}: {state_label}"
+                )
+            else:
+                self._state_tooltip.set_text(f"{self.day.isoformat()}: {state_label}")
+        elif self.habit.period and self.habit.period != EVERY_DAY:
             if CStatus.PERIOD_DONE in self.status:
                 unchecked = "done"
 
+        self.props(f'aria-label="{label}"')
         self.props(f'checked-icon="{checked}" unchecked-icon="{unchecked}" keep-color')
 
 
@@ -504,11 +555,20 @@ class HabitDeleteButton(ui.button):
         self.refresh()
 
 
+KIND_OPTIONS = {
+    HabitKind.BUILD.value: "Build (good habit)",
+    HabitKind.AVOID.value: "Avoid (bad habit)",
+}
+
+
 class HabitAddButton(ui.input):
-    def __init__(self, habit_list: HabitList, refresh: Callable) -> None:
+    def __init__(
+        self, habit_list: HabitList, refresh: Callable, kind_select=None
+    ) -> None:
         super().__init__("New item")
         self.habit_list = habit_list
         self.refresh = refresh
+        self.kind_select = kind_select
         self.on("keydown.enter", self._async_task)
         self.props("dense")
 
@@ -518,8 +578,9 @@ class HabitAddButton(ui.input):
             return
 
         name, tags = HabitNameInput.decode_name(self.value)
-        await self.habit_list.add(name, tags)
-        logger.info(f"Added new habit: {name} {tags}")
+        kind = HabitKind(self.kind_select.value) if self.kind_select else HabitKind.BUILD
+        await self.habit_list.add(name, tags, kind=kind)
+        logger.info(f"Added new habit: {name} {tags} kind={kind.value}")
         self.refresh()
         self.set_value("")
 
@@ -570,7 +631,13 @@ class HabitDateInput(ui.date):
             return
 
         self.props(f"default-year-month={day.strftime(MONTH_MASK)}")
-        await habit_tick(self.habit, day, bool(value))
+        if self.habit.kind == HabitKind.AVOID:
+            await habit_tick(
+                self.habit, day, bool(value),
+                state=DayState.CLEAN if value else None,
+            )
+        else:
+            await habit_tick(self.habit, day, bool(value))
         self.value = self._tick_days
 
         if self.refreshs:
@@ -662,6 +729,12 @@ class CalendarCheckBox(ui.checkbox):
 
         self.classes("inline-block")
         self.props("dense")
+        self._state_tooltip = None
+        if habit.kind == HabitKind.AVOID:
+            state = self.record.state if self.record else None
+            self._state_tooltip = self.tooltip(
+                f"{day.isoformat()}: {state.value if state else 'not logged'}"
+            )
         unchecked_icon, checked_icon = self._icon_svg()
         self.props(f'unchecked-icon="{unchecked_icon}"')
         self.props(f'checked-icon="{checked_icon}"')
@@ -684,6 +757,12 @@ class CalendarCheckBox(ui.checkbox):
         if dark == False:
             unchecked_color = "rgb(222,222,222)"
             unchecked_text_color = "rgb(100,100,100)"
+
+        # AVOID slipped day: red square (clean uses the checked square,
+        # unlogged the plain grey square)
+        if self.record and self.record.state == DayState.SLIPPED:
+            unchecked_color = "rgb(198,40,40)"
+            unchecked_text_color = "rgb(255,255,255)"
 
         # Period done -> Normalization + Linear Interpolation
         if CStatus.PERIOD_DONE in self.status:
@@ -725,9 +804,29 @@ class CalendarCheckBox(ui.checkbox):
         )
 
     async def _async_click_task(self, e: events.ValueChangeEventArguments):
-        # Update persistent storage
-        await self.habit.tick(self.day, e.value)
-        logger.info(f"Day {self.day} ticked: {e.value}")
+        if self.habit.kind == HabitKind.AVOID:
+            # Tri-state cycle: unlogged -> clean -> slipped -> unlogged
+            record = self.habit.record_by(self.day)
+            current = record.state if record else None
+            nxt = {
+                None: DayState.CLEAN,
+                DayState.CLEAN: DayState.SLIPPED,
+                DayState.SLIPPED: None,
+            }[current]
+            await self.habit.tick(self.day, nxt == DayState.CLEAN, state=nxt)
+            self.record = self.habit.record_by(self.day)
+            self.value = nxt == DayState.CLEAN
+            unchecked_icon, checked_icon = self._icon_svg()
+            self.props(f'unchecked-icon="{unchecked_icon}"')
+            self.props(f'checked-icon="{checked_icon}"')
+            state_label = nxt.value if nxt else "not logged"
+            if getattr(self, "_state_tooltip", None) is not None:
+                self._state_tooltip.set_text(f"{self.day.isoformat()}: {state_label}")
+            logger.info(f"Day {self.day} state: {state_label}")
+        else:
+            # Update persistent storage
+            await self.habit.tick(self.day, e.value)
+            logger.info(f"Day {self.day} ticked: {e.value}")
 
         if self.refresh:
             logger.debug("refresh page")
@@ -847,6 +946,8 @@ class HabitStreakBadge(ui.badge):
         NO_STREAK = "0"
         NO_PERIOD = "-"
 
+        if habit.kind == HabitKind.AVOID:
+            return str(avoid_stats(habit, today)["current_streak"])
         if habit.period:
             streaks = compose_habit_streaks(today, habit)
 
@@ -931,7 +1032,11 @@ def habit_notes(habit: Habit, limit: int = 10):
         for record in notes[:limit]:
             text = record.text
             # text = record.text.replace(" ", "&nbsp;")
-            color = "primary" if record.done else "grey-8"
+            color = (
+                "negative"
+                if record.state == DayState.SLIPPED
+                else "primary" if record.done else "grey-8"
+            )
             with ui.timeline_entry(
                 subtitle=record.day.strftime("%B %d, %Y"),
                 color=color,
@@ -969,6 +1074,16 @@ def compose_habit_streaks(today: datetime.date, habit: Habit):
         data.insert(0, streak_count)
 
     return {"months": months, "data": data}
+
+
+def avoid_stats_text(today: datetime.date, habit: Habit) -> str:
+    stats = avoid_stats(habit, today)
+    return (
+        f"Clean streak: {stats['current_streak']} "
+        f"(best {stats['longest_streak']}) · "
+        f"Clean days: {stats['clean_days']} · "
+        f"Slipped days: {stats['slipped_days']}"
+    )
 
 
 def habit_streak(today: datetime.date, habit: Habit):
@@ -1267,8 +1382,11 @@ def habit_edit_dialog(habit: Habit) -> ui.dialog:
         logger.info(f"Habit chips changed to {habit.chips}")
 
     async def save() -> None:
+        habit.kind = HabitKind(kind_select.value)
         if habit not in habit.habit_list.habits:
-            await habit.habit_list.add(habit.name, tags=habit.tags)
+            await habit.habit_list.add(
+                habit.name, tags=habit.tags, kind=habit.kind
+            )
 
         try_update_period()
         try_update_chips()
@@ -1280,6 +1398,7 @@ def habit_edit_dialog(habit: Habit) -> ui.dialog:
         period_count.value = str(EVERY_DAY.period_count)
         target_count.value = str(EVERY_DAY.target_count)
         chips.value = views.get_default_chips()
+        kind_select.value = HabitKind.BUILD.value
 
     with ui.dialog() as dialog, ui.card().props("flat") as card:
         dialog.props('backdrop-filter="blur(4px)"')
@@ -1288,6 +1407,10 @@ def habit_edit_dialog(habit: Habit) -> ui.dialog:
         with ui.column().classes("w-full"):
             habit_name_input = HabitNameInput(habit, label="Name")
             habit_name_input.classes("w-full")
+
+            kind_select = ui.select(
+                KIND_OPTIONS, value=habit.kind.value, label="Habit type"
+            ).props("dense").classes("w-full")
 
             # Habit Frequency
             with ui.row().classes("items-center"):

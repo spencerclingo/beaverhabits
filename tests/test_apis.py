@@ -855,3 +855,82 @@ def test_complete_nonexistent_habit(auth_headers, client: TestClient):
         headers=auth_headers,
     )
     assert response.status_code == 404
+
+
+# ============================================================================
+# Avoid (bad) habits
+# ============================================================================
+
+
+def test_avoid_habit_api_flow(auth_headers, client: TestClient):
+    response = client.post(
+        "/api/v1/habits",
+        json={"name": "No soda", "kind": "avoid"},
+        headers=auth_headers,
+    )
+    assert response.status_code == 200
+    habit = response.json()
+    assert habit["kind"] == "avoid"
+    habit_id = habit["id"]
+
+    # Log a slipped day and a clean day via state.
+    response = client.post(
+        f"/api/v1/habits/{habit_id}/completions",
+        json={"date_fmt": "%d-%m-%Y", "date": "13-12-2026", "state": "slipped"},
+        headers=auth_headers,
+    )
+    assert response.status_code == 200
+    assert response.json() == {
+        "day": "13-12-2026",
+        "done": False,
+        "state": "slipped",
+    }
+
+    response = client.post(
+        f"/api/v1/habits/{habit_id}/completions",
+        json={"date_fmt": "%d-%m-%Y", "date": "14-12-2026", "state": "clean"},
+        headers=auth_headers,
+    )
+    assert response.status_code == 200
+    assert response.json()["done"] is True
+    assert response.json()["state"] == "clean"
+
+    # Conflicting done/state is rejected.
+    response = client.post(
+        f"/api/v1/habits/{habit_id}/completions",
+        json={
+            "date_fmt": "%d-%m-%Y",
+            "date": "14-12-2026",
+            "done": True,
+            "state": "slipped",
+        },
+        headers=auth_headers,
+    )
+    assert response.status_code == 400
+
+    # Slipped days are listable; clean days are the default completions.
+    response = client.get(
+        f"/api/v1/habits/{habit_id}/completions?status=slipped",
+        headers=auth_headers,
+    )
+    assert response.json() == ["13-12-2026"]
+    response = client.get(
+        f"/api/v1/habits/{habit_id}/completions", headers=auth_headers
+    )
+    assert response.json() == ["14-12-2026"]
+
+    # Kind and day states round-trip through export.
+    response = client.get("/api/v1/habits/export", headers=auth_headers)
+    exported = [h for h in response.json()["habits"] if h["id"] == habit_id]
+    assert exported and exported[0]["kind"] == "avoid"
+    states = {r["day"]: r.get("state") for r in exported[0]["records"]}
+    assert states == {"2026-12-13": "slipped", "2026-12-14": "clean"}
+
+
+def test_state_rejected_for_build_habit(auth_headers, sample_habit, client: TestClient):
+    response = client.post(
+        f"/api/v1/habits/{sample_habit['id']}/completions",
+        json={"date_fmt": "%d-%m-%Y", "date": "14-12-2026", "state": "clean"},
+        headers=auth_headers,
+    )
+    assert response.status_code == 400

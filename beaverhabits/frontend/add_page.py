@@ -2,6 +2,7 @@ from nicegui import ui
 
 from beaverhabits.frontend import components
 from beaverhabits.frontend.components import (
+    KIND_OPTIONS,
     HabitAddButton,
     HabitDeleteButton,
     HabitNameInput,
@@ -9,6 +10,7 @@ from beaverhabits.frontend.components import (
 )
 from beaverhabits.frontend.layout import layout
 from beaverhabits.storage.storage import (
+    HabitKind,
     HabitList,
     HabitListBuilder,
     HabitStatus,
@@ -43,5 +45,8 @@ def add_page_ui(habit_list: HabitList):
             add_ui(habit_list)
 
         with ui.grid(columns=10, rows=1).classes("w-full gap-0 items-center"):
-            add = HabitAddButton(habit_list, add_ui.refresh)
-            add.classes("col-span-8")
+            kind_select = ui.select(
+                KIND_OPTIONS, value=HabitKind.BUILD.value, label="Type"
+            ).props("dense").classes("col-span-3")
+            add = HabitAddButton(habit_list, add_ui.refresh, kind_select=kind_select)
+            add.classes("col-span-7")
